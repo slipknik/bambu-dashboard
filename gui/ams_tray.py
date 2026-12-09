@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, QRect
+from PySide6.QtCore import Qt, QRect, QRectF
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics,
     QPainter, QPainterPath, QPen,
@@ -27,6 +27,7 @@ class AmsTraySlot(QWidget):
         self._color      = QColor("#444444")
         self._is_empty   = True
         self._is_active  = False
+        self._temp_text  = ""
 
     def set_filled(self, material: str, color_hex: str) -> None:
         self._material = material or "?"
@@ -42,6 +43,17 @@ class AmsTraySlot(QWidget):
 
     def set_active(self, active: bool) -> None:
         self._is_active = active
+        self.update()
+
+    def set_temp(self, temp: Optional[float], target: Optional[float]) -> None:
+        """Temperatura dell'ugello legato a questo slot (P3C), scritta sotto il riquadro."""
+        if temp is None:
+            return
+        txt = f"{temp:.0f}"
+        if target and abs(target - temp) >= 2:
+            txt += f"/{target:.0f}"
+        self._temp_text = txt + "°"
+        self.setFixedHeight(CARD_HEIGHT + 16)
         self.update()
 
     # ── disegno ─────────────────────────────────────────────────────────────
@@ -85,6 +97,13 @@ class AmsTraySlot(QWidget):
 
         p.restore()
 
+        # Bordo grigio sottile: senza, il bianco (materiale e filamento) sparisce
+        # sugli sfondi chiari. Grigio medio = visibile sia su tema chiaro sia scuro.
+        if not self._is_active:
+            p.setPen(QPen(QColor("#8a8a8a"), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(unified_rect).adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
+
         # Bordo verde quando attivo (circonda la tabellina di materiale + colore)
         if self._is_active:
             bp = QPen(QColor("#19F01C"), 2)
@@ -108,6 +127,15 @@ class AmsTraySlot(QWidget):
                 p.setFont(mf)
                 p.setPen(QColor("black"))
                 p.drawText(cr_material, Qt.AlignmentFlag.AlignCenter, self._material)
+
+        # Temperatura ugello sotto il riquadro: verde solo per quello in uso
+        if self._temp_text:
+            tf = QFont()
+            tf.setPixelSize(14)
+            tf.setBold(self._is_active)
+            p.setFont(tf)
+            p.setPen(QColor("#19F01C") if self._is_active else QColor("#9e9e9e"))
+            p.drawText(QRect(0, 62, w, 18), Qt.AlignmentFlag.AlignCenter, self._temp_text)
 
         p.end()
 # ─────────────────────────────────────────────────────────────────────────────
@@ -135,7 +163,7 @@ class AmsUnitWidget(QWidget):
         self._btn.setFixedWidth(130)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setStyleSheet(
-            "QPushButton { color: #e0e0e0; font-size: 15px; font-weight: bold;"
+            "QPushButton { color: #e0e0e0; font-size: 14px; font-weight: bold;"
             " text-align: left; padding: 1px 6px; border: none; background: transparent; }"
             "QPushButton:hover { color: #fff; }"
         )

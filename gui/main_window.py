@@ -20,9 +20,10 @@ from PySide6.QtWidgets import (
     QPushButton, QMessageBox, QListWidget, QListWidgetItem,
     QDialog, QDialogButtonBox, QTabWidget, QSystemTrayIcon,
     QSizePolicy, QTableWidget, QTableWidgetItem, QHeaderView,
-    QDoubleSpinBox, QMenu,
+    QDoubleSpinBox, QMenu, QTextBrowser, QProgressDialog,
 )
 
+from app_version import get_app_version, parse_version
 from bambu_cloud import BambuCloudClient, BambuAuthError
 from bambu_mqtt import PrinterConnection
 from config import AppConfig, load_config, save_config
@@ -105,6 +106,54 @@ class _PreviewFetcher(QObject):
             pass
 
 
+_GITHUB_API_LATEST = "https://api.github.com/repos/slipknik/bambu-dashboard/releases/latest"
+
+
+class _UpdateChecker(QObject):
+    """Interroga l'API GitHub per l'ultima release, in un thread separato."""
+    finished = Signal(object)  # dict della release, oppure Exception
+
+    def check_async(self) -> None:
+        threading.Thread(target=self._check, daemon=True).start()
+
+    def _check(self) -> None:
+        try:
+            resp = requests.get(
+                _GITHUB_API_LATEST, timeout=15,
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            resp.raise_for_status()
+            self.finished.emit(resp.json())
+        except Exception as exc:
+            self.finished.emit(exc)
+
+
+class _UpdateDownloader(QObject):
+    """Scarica l'installer della release in un thread, con progresso."""
+    progress = Signal(int)   # percentuale 0-100
+    done = Signal(str)       # percorso del file scaricato
+    failed = Signal(str)
+
+    def download_async(self, url: str, dest_path: str) -> None:
+        threading.Thread(target=self._download, args=(url, dest_path), daemon=True).start()
+
+    def _download(self, url: str, dest_path: str) -> None:
+        try:
+            with requests.get(url, stream=True, timeout=30) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or 0)
+                read = 0
+                with open(dest_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        f.write(chunk)
+                        read += len(chunk)
+                        if total:
+                            self.progress.emit(int(read * 100 / total))
+            self.done.emit(dest_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class PrinterPickerDialog(QDialog):
     def __init__(self, devices: list[dict], already_added: set[str], parent=None):
         super().__init__(parent)
@@ -145,7 +194,7 @@ class PrinterPickerDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Bambu Dashboard")
+        self.setWindowTitle(f"Bambu Dashboard v{get_app_version()}")
         self.resize(1024, 600)
 
         self.config: AppConfig = load_config()
@@ -243,6 +292,26 @@ class MainWindow(QMainWindow):
         self.logout_action = toolbar.addAction(tr("tb_logout"))
         self.logout_action.triggered.connect(self._do_logout)
 
+        # Avvio automatico: menu Sì/No, visibile solo nell'exe compilato
+        # (in sviluppo la voce di registro punterebbe a python.exe)
+        if getattr(sys, "frozen", False):
+            auto_btn = QPushButton(tr("tb_autostart"))
+            auto_btn.setFlat(True)
+            auto_btn.setStyleSheet("QPushButton { padding: 2px 8px; } QPushButton::menu-indicator { width: 0; }")
+            auto_menu = QMenu(self)
+            self._autostart_yes = auto_menu.addAction(tr("yes"))
+            self._autostart_no = auto_menu.addAction(tr("no"))
+            for a in (self._autostart_yes, self._autostart_no):
+                a.setCheckable(True)
+            self._autostart_yes.triggered.connect(lambda: self._set_autostart_choice(True))
+            self._autostart_no.triggered.connect(lambda: self._set_autostart_choice(False))
+            self._sync_autostart_checks(_is_autostart())
+            auto_btn.setMenu(auto_menu)
+            toolbar.addWidget(auto_btn)
+            self.autostart_btn = auto_btn
+        else:
+            self.autostart_btn = None
+
         # Menu selezione lingua
         lang_btn = QPushButton(tr("tb_language"))
         lang_btn.setFlat(True)
@@ -256,37 +325,118 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(lang_btn)
         self._lang_btn = lang_btn
 
-        # Avvio automatico: visibile solo nell'exe compilato (non durante sviluppo)
-        if getattr(sys, "frozen", False):
-            # Spacer per spingere tutto a destra
-            spacer = QWidget()
-            spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            toolbar.addWidget(spacer)
-
-            self.autostart_btn = QPushButton(tr("tb_autostart"))
-            self.autostart_btn.setCheckable(True)
-            self.autostart_btn.setChecked(_is_autostart())
-            self._update_autostart_btn_style(self.autostart_btn.isChecked())
-            self.autostart_btn.toggled.connect(self._toggle_autostart)
-            toolbar.addWidget(self.autostart_btn)
-        else:
-            self.autostart_btn = None
+        # Controllo aggiornamenti da GitHub
+        self.updates_action = toolbar.addAction(tr("tb_updates"))
+        self.updates_action.triggered.connect(self._check_updates)
 
         self._update_login_ui()
 
-    def _update_autostart_btn_style(self, checked: bool) -> None:
-        if not hasattr(self, "autostart_btn") or self.autostart_btn is None:
+    def _sync_autostart_checks(self, enabled: bool) -> None:
+        self._autostart_yes.setChecked(enabled)
+        self._autostart_no.setChecked(not enabled)
+
+    def _set_autostart_choice(self, enable: bool) -> None:
+        _set_autostart(enable)
+        self._sync_autostart_checks(enable)
+        msg = tr("autostart_on") if enable else tr("autostart_off")
+        self.statusBar().showMessage(msg, 4000)
+
+    # ------------------------------------------------------------------
+    # Aggiornamenti da GitHub
+    # ------------------------------------------------------------------
+    def _check_updates(self) -> None:
+        self.statusBar().showMessage(tr("upd_checking"), 5000)
+        self._update_checker = _UpdateChecker(self)
+        self._update_checker.finished.connect(self._on_update_checked)
+        self._update_checker.check_async()
+
+    def _on_update_checked(self, result) -> None:
+        if isinstance(result, Exception):
+            QMessageBox.warning(self, tr("tb_updates"), tr("upd_error").format(e=result))
             return
-        if checked:
-            self.autostart_btn.setStyleSheet(
-                "QPushButton { background-color: #19F01C; color: black; font-weight: bold; padding: 4px 12px; border-radius: 4px; border: none; }"
-                "QPushButton:hover { background-color: #00c853; }"
-            )
-        else:
-            self.autostart_btn.setStyleSheet(
-                "QPushButton { background-color: #e53935; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; border: none; }"
-                "QPushButton:hover { background-color: #d32f2f; }"
-            )
+
+        latest_tag = str(result.get("tag_name") or "")
+        current = get_app_version()
+        if parse_version(latest_tag) <= parse_version(current):
+            QMessageBox.information(self, tr("tb_updates"), tr("upd_uptodate").format(v=current))
+            return
+
+        # Cerca l'asset installer (.exe) nella release
+        asset_url, asset_name = None, "BambuDashboard_Setup.exe"
+        for a in result.get("assets", []):
+            name = str(a.get("name") or "")
+            if name.lower().endswith(".exe"):
+                asset_url, asset_name = a.get("browser_download_url"), name
+                break
+
+        # Dialog con changelog e scelta Aggiorna / Più tardi
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("tb_updates"))
+        dlg.resize(560, 440)
+        lay = QVBoxLayout(dlg)
+        header = QLabel(tr("upd_available").format(v=latest_tag.lstrip("v"), c=current))
+        header.setStyleSheet("font-size: 15px; font-weight: bold;")
+        lay.addWidget(header)
+        chlog_lbl = QLabel(tr("upd_changelog"))
+        chlog_lbl.setStyleSheet("color: #aaa;")
+        lay.addWidget(chlog_lbl)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        body = result.get("body") or ""
+        try:
+            browser.setMarkdown(body)
+        except Exception:
+            browser.setPlainText(body)
+        lay.addWidget(browser, 1)
+        btns = QHBoxLayout()
+        btn_later = QPushButton(tr("upd_btn_later"))
+        btn_update = QPushButton(tr("upd_btn_update"))
+        btn_update.setStyleSheet(
+            "QPushButton { background-color: #19F01C; color: black; font-weight: bold;"
+            " padding: 8px 24px; border-radius: 4px; border: none; }"
+            "QPushButton:hover { background-color: #00c853; }"
+        )
+        btns.addStretch()
+        btns.addWidget(btn_later)
+        btns.addWidget(btn_update)
+        lay.addLayout(btns)
+        btn_later.clicked.connect(dlg.reject)
+        btn_update.clicked.connect(dlg.accept)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if not asset_url:
+            QMessageBox.warning(self, tr("tb_updates"), tr("upd_no_asset"))
+            return
+        self._start_update_download(asset_url, asset_name)
+
+    def _start_update_download(self, url: str, filename: str) -> None:
+        import tempfile
+        dest = os.path.join(tempfile.gettempdir(), filename)
+        self._dl_progress = QProgressDialog(tr("upd_downloading"), None, 0, 100, self)
+        self._dl_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._dl_progress.setMinimumDuration(0)
+        self._dl_progress.setValue(0)
+        self._update_downloader = _UpdateDownloader(self)
+        self._update_downloader.progress.connect(self._dl_progress.setValue)
+        self._update_downloader.done.connect(self._on_update_downloaded)
+        self._update_downloader.failed.connect(self._on_update_failed)
+        self._update_downloader.download_async(url, dest)
+
+    def _on_update_downloaded(self, path: str) -> None:
+        self._dl_progress.close()
+        try:
+            # Avvia l'installer: gestisce da solo l'upgrade e chiude l'app
+            # (CloseApplications=force in installer.iss)
+            os.startfile(path)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("tb_updates"), str(exc))
+            return
+        self._exit_app()
+
+    def _on_update_failed(self, err: str) -> None:
+        self._dl_progress.close()
+        QMessageBox.warning(self, tr("tb_updates"), tr("upd_error").format(e=err))
 
     def _update_login_ui(self) -> None:
         logged_in = bool(self.config.access_token)
@@ -299,6 +449,8 @@ class MainWindow(QMainWindow):
         self.refresh_action.setEnabled(logged_in)
         self.refresh_action.setText(tr("tb_refresh"))
         self._lang_btn.setText(tr("tb_language"))
+        if hasattr(self, "updates_action"):
+            self.updates_action.setText(tr("tb_updates"))
 
     def _change_language(self, lang: str) -> None:
         """Cambia lingua, salva la preferenza e ricostruisce la UI."""
@@ -311,6 +463,8 @@ class MainWindow(QMainWindow):
         self._update_login_ui()
         if self.autostart_btn:
             self.autostart_btn.setText(tr("tb_autostart"))
+            self._autostart_yes.setText(tr("yes"))
+            self._autostart_no.setText(tr("no"))
         # Aggiorna tab storico se esiste
         if hasattr(self, "history_tab"):
             idx = self.tab_widget.indexOf(self.history_tab)
@@ -325,12 +479,6 @@ class MainWindow(QMainWindow):
 
     def _save_config(self) -> None:
         save_config(self.config)
-
-    def _toggle_autostart(self, checked: bool) -> None:
-        _set_autostart(checked)
-        self._update_autostart_btn_style(checked)
-        msg = tr("autostart_on") if checked else tr("autostart_off")
-        self.statusBar().showMessage(msg, 4000)
 
     # ------------------------------------------------------------------
     def _startup(self) -> None:
@@ -471,9 +619,15 @@ class MainWindow(QMainWindow):
             self.tab_widget.addTab(card, printer.name)
             self.cards[printer.dev_id] = card
 
-        # Aggiunge il tab dello Storico
-        self.history_tab = PrintHistoryWidget(self)
-        self.tab_widget.addTab(self.history_tab, f"📜 {tr('tab_history')}")
+        # Aggiunge il tab dello Storico. In try/except: un errore qui (es. dati
+        # storico inattesi) non deve MAI bloccare _startup e impedire la
+        # connessione MQTT alle stampanti (successo: card DISCONNECTED per sempre).
+        try:
+            self.history_tab = PrintHistoryWidget(self)
+            self.tab_widget.addTab(self.history_tab, f"📜 {tr('tab_history')}")
+        except Exception as exc:
+            self.history_tab = None
+            print(f"Errore creazione tab storico: {exc}")
 
         # Tab bar visibile sempre con stampanti reali o storico
         self.tab_widget.tabBar().setVisible(True)
@@ -844,8 +998,10 @@ class PrintHistoryWidget(QWidget):
 
         total_prints = len(history_data)
         completed_prints = sum(1 for x in history_data if x.get("status") == "Completata")
-        total_weight = sum(x.get("weight_g", 0) for x in history_data)
-        total_cost = sum(x.get("weight_g", 0) * filament_price_per_g for x in history_data)
+        # NB: "weight_g" può essere presente ma valere None (peso non rilevato):
+        # .get(chiave, 0) NON copre quel caso, serve "or 0".
+        total_weight = sum((x.get("weight_g") or 0) for x in history_data)
+        total_cost = sum((x.get("weight_g") or 0) * filament_price_per_g for x in history_data)
 
         self.lbl_total.setText(f"{tr('hist_total')} {total_prints}")
         self.lbl_completed.setText(f"{tr('hist_completed')} {completed_prints}")
@@ -862,7 +1018,7 @@ class PrintHistoryWidget(QWidget):
             dur_str = f"{dur} min" if dur is not None else "N/D"
             self.table.setItem(r, 3, QTableWidgetItem(dur_str))
             
-            weight = item.get("weight_g", 0)
+            weight = item.get("weight_g") or 0
             weight_str = f"{weight:.1f} g" if weight else "N/D"
             self.table.setItem(r, 4, QTableWidgetItem(weight_str))
             
@@ -928,7 +1084,7 @@ class PrintHistoryWidget(QWidget):
                 
                 filament_price_per_g = self.main_window.config.filament_cost_per_kg / 1000.0
                 for item in history_data:
-                    weight = item.get("weight_g", 0)
+                    weight = item.get("weight_g") or 0
                     cost = weight * filament_price_per_g
                     writer.writerow([
                         item.get("timestamp", ""),

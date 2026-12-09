@@ -184,6 +184,17 @@ class AmsTray:
 
 
 @dataclass
+class NozzleTool:
+    """Un ugello del cambio utensile (P3C). addr = posizione 0..6 nel magazzino."""
+    addr: int
+    temp: Optional[float] = None
+    target: Optional[float] = None
+    active: bool = False            # montato sulla testina in questo momento
+    ams_id: Optional[int] = None    # slot AMS legato all'ugello (da snow), None se vuoto
+    slot: Optional[int] = None
+
+
+@dataclass
 class AmsUnit:
     unit_id: str
     humidity: Optional[int] = None       # percentuale reale (humidity_raw)
@@ -234,6 +245,7 @@ class PrinterStatus:
     chamber_fan_percent: Optional[int] = None
     heatbreak_fan_percent: Optional[int] = None  # ventola heatbreak (presente nel log A1)
 
+    tools: list["NozzleTool"] = field(default_factory=list)  # ugelli a cambio utensile (P3C: 7)
     ams_units: list[AmsUnit] = field(default_factory=list)
     ams_tray_now: Optional[int] = None
     ams_external_active: bool = False
@@ -324,9 +336,24 @@ class PrinterStatus:
             15: tr("stg_temp_check"),
             16: tr("stg_user_pause"),
             17: tr("stg_door"),
+            18: tr("stg_lidar"),
             19: tr("stg_flow"),
             20: tr("stg_nozzle_fail"),
             21: tr("stg_bed_fail"),
+            22: tr("stg_unload"),
+            23: tr("stg_skip_pause"),
+            24: tr("stg_load"),
+            25: tr("stg_motor_noise"),
+            26: tr("stg_ams_lost"),
+            27: tr("stg_heatbreak_fan"),
+            28: tr("stg_chamber_err"),
+            29: tr("stg_chamber_cool"),
+            30: tr("stg_gcode_pause"),
+            31: tr("stg_motor_show"),
+            32: tr("stg_nozzle_covered"),
+            33: tr("stg_cutter_err"),
+            34: tr("stg_first_layer_err"),
+            35: tr("stg_clog"),
         }
         return _stage_map.get(self.print_sub_stage, f"Stage {self.print_sub_stage}")
 
@@ -458,6 +485,25 @@ class PrinterStatus:
                 status.pos_x = _safe_float(tool.get("pos_x"))
                 status.pos_y = _safe_float(tool.get("pos_y"))
                 status.pos_z = _safe_float(tool.get("pos_z"))
+            status.tools = _parse_tools(dev.get("nozzle"))
+            # P3C: nozzle_temper in radice segue l'ugello appena parcheggiato,
+            # non quello in uso. Quello vero e' nell'estrusore (stesso impacchettamento).
+            ext = dev.get("extruder")
+            ext_info = ext.get("info") if isinstance(ext, dict) else None
+            if status.tools and isinstance(ext_info, list) and ext_info and isinstance(ext_info[0], dict):
+                raw = _safe_int(ext_info[0].get("temp"))
+                if raw is not None:
+                    status.nozzle_temp = float(raw & 0xFFFF)
+                    status.nozzle_target = float(raw >> 16)
+            # Camera: la P3C non manda chamber_temper, ma device.ctc.info.temp
+            # (stesso impacchettamento, 16 bit bassi = attuale; 34 °C a piatto 55).
+            # Arriva solo col pushall: se non cambia non viene rimandata.
+            ctc = dev.get("ctc")
+            ctc_info = ctc.get("info") if isinstance(ctc, dict) else None
+            if status.chamber_temp is None and isinstance(ctc_info, dict):
+                raw = _safe_int(ctc_info.get("temp"))
+                if raw is not None:
+                    status.chamber_temp = float(raw & 0xFFFF)
 
         err = p.get("print_error")
         status.last_error = str(err) if err else None
@@ -492,6 +538,45 @@ def _fan_to_percent(value) -> Optional[int]:
     if raw <= 15:
         return round((raw / 15) * 100)
     return min(raw, 100)
+
+
+def _parse_tools(nozzle_raw) -> list[NozzleTool]:
+    """device.nozzle.info della P3C: un elemento per ugello del magazzino.
+
+    temp e' impacchettato: 16 bit bassi = attuale, 16 bit alti = obiettivo
+    (verificato su device.bed: 0x1E0024 = 36 attuale / 30 obiettivo, come
+    bed_temper / bed_target_temper). L'ugello montato sulla testina ha id < 16
+    (id dell'estrusore), quelli nel magazzino id 16 + addr_id.
+    snow = (id AMS << 8) | slot del filamento legato (0x2100..0x2106 sulla P3C,
+    AMS 33); byte alto >= 0xF0 = nessun filamento.
+    Con 2 ugelli o meno (H2D) non serve: restituisce lista vuota.
+    Verificato su registrazione MQTT reale della P3C (3 cambi ugello).
+    """
+    if not isinstance(nozzle_raw, dict):
+        return []
+    info = nozzle_raw.get("info")
+    if not isinstance(info, list) or len(info) <= 2:
+        return []
+    tools = []
+    for n in info:
+        if not isinstance(n, dict):
+            continue
+        addr = _safe_int(n.get("addr_id"))
+        raw = _safe_int(n.get("temp"))
+        nid = _safe_int(n.get("id"))
+        snow = _safe_int(n.get("snow"))
+        if addr is None:
+            continue
+        legato = snow is not None and (snow >> 8) < 0xF0
+        tools.append(NozzleTool(
+            addr=addr,
+            temp=float(raw & 0xFFFF) if raw is not None else None,
+            target=float(raw >> 16) if raw is not None else None,
+            active=nid is not None and nid < 16,
+            ams_id=(snow >> 8) if legato else None,
+            slot=(snow & 0xFF) if legato else None,
+        ))
+    return sorted(tools, key=lambda t: t.addr)
 
 
 def _parse_ams(ams_payload) -> list[AmsUnit]:

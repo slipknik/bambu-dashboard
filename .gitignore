@@ -32,3 +32,4 @@ dist.zip
 *backup*.py
 
 .claude/
+version.py

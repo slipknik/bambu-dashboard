@@ -37,6 +37,19 @@ Write-Host "2/3  Installazione dipendenze..." -ForegroundColor Yellow
 uv pip install -r requirements.txt pyinstaller --python .venv\Scripts\python.exe --quiet
 if ($LASTEXITCODE -ne 0) { Write-Host "ERRORE durante pip install" -ForegroundColor Red; exit 1 }
 
+# --- Genera version.py da installer.iss --------------------------------------
+# La versione vive SOLO in installer.iss: qui la estraiamo e creiamo version.py
+# che PyInstaller includera' nell'exe (usato per titolo finestra e aggiornamenti).
+$issContent = Get-Content (Join-Path $PSScriptRoot "installer.iss") -Raw
+if ($issContent -match '#define\s+AppVersion\s+"([^"]+)"') {
+    $appVer = $Matches[1]
+    Set-Content -Path (Join-Path $PSScriptRoot "version.py") -Value "APP_VERSION = `"$appVer`"" -Encoding UTF8
+    Write-Host "     Versione: $appVer (version.py generato)" -ForegroundColor Cyan
+} else {
+    Write-Host "ERRORE: AppVersion non trovata in installer.iss" -ForegroundColor Red
+    exit 1
+}
+
 # --- Build ------------------------------------------------------------------
 Write-Host "3/3  Build in corso (puo' volerci qualche minuto)..." -ForegroundColor Yellow
 .venv\Scripts\pyinstaller.exe bambu_dashboard.spec --clean --noconfirm

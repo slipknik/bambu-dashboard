@@ -429,10 +429,13 @@ class PrinterCard(QWidget):
         from models import ams_status_label as _ams_status_label
 
         # Controlla PRIMA del loop se qualche slot ha il bit 4 di state attivo.
+        # IMPORTANTE: include anche le unità esterne (essiccatore / AMS HT):
+        # se il filamento in uso viene da lì, il bit 4 sta sul loro tray e
+        # escluderle farebbe ricadere sul fallback tray_now che evidenzia
+        # erroneamente A1.
         any_state_bit4 = any(
             bool(tray.state & 16)
             for unit in status.ams_units
-            if not unit.is_external
             for tray in unit.trays
         )
 
@@ -462,6 +465,16 @@ class PrinterCard(QWidget):
                         slot.set_empty()
                     else:
                         slot.set_filled(tray.material, tray.color_hex)
+                    tool = _tool_for(status.tools, unit.unit_id, tray_num)
+                    if status.tools:
+                        # P3C: attivo = slot dell'ugello montato (il bit 4 e' acceso su tutti)
+                        slot.set_active(tool is not None and tool.active)
+                    else:
+                        # Anche l'essiccatore/AMS HT può essere la fonte attiva:
+                        # su firmware recenti lo segnala il bit 4 di tray.state.
+                        slot.set_active(any_state_bit4 and bool(tray.state & 16))
+                    if tool is not None:
+                        slot.set_temp(tool.temp, tool.target)
                     unit_w.add_slot(slot)
             else:
                 label = f"AMS {regular_index + 1}"
@@ -488,7 +501,14 @@ class PrinterCard(QWidget):
                         slot.set_empty()
                     else:
                         slot.set_filled(tray.material, tray.color_hex)
-                    if any_state_bit4:
+                    tool = _tool_for(status.tools, unit.unit_id, tray_num)
+                    if tool is not None:
+                        slot.set_temp(tool.temp, tool.target)
+                    if status.tools:
+                        # P3C: attivo = slot dell'ugello montato sulla testina
+                        # (il bit 4 di tray.state e' acceso su tutti gli slot)
+                        is_active = tool is not None and tool.active
+                    elif any_state_bit4:
                         # P2S e firmware recenti: usa il bit 4 di tray.state
                         is_active = not status.ams_external_active and bool(tray.state & 16)
                     else:
@@ -564,3 +584,18 @@ class PrinterCard(QWidget):
 
 def _fmt(value: Optional[float]) -> str:
     return f"{value:.0f}" if value is not None else "—"
+
+
+def _tool_for(tools, unit_id, slot_num):
+    """Ugello (P3C) legato allo slot: dal campo snow; lo slot vuoto non ha snow
+    e si abbina per posizione (ugello N = slot N, verificato sulla P3C)."""
+    try:
+        uid = int(unit_id)
+    except (TypeError, ValueError):
+        return None
+    for t in tools:
+        if t.ams_id == uid and t.slot == slot_num:
+            return t
+    if any(t.ams_id == uid for t in tools):
+        return next((t for t in tools if t.ams_id is None and t.addr == slot_num), None)
+    return None
