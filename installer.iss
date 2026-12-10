@@ -9,7 +9,7 @@
 ; Output: dist\BambuDashboard_Setup.exe
 
 #define AppName      "Bambu Dashboard"
-#define AppVersion   "1.3.4"
+#define AppVersion   "1.3.5"
 #define AppPublisher "Bambu Dashboard"
 #define AppExeName   "BambuDashboard.exe"
 #define AppGUID      "{{B56C71D2-8A2D-4B9F-8408-A9369C9588C0}"
@@ -113,6 +113,9 @@ end;
 
 // ── Setup init: handle existing installation ─────────────────────────────────
 
+function SetEnvironmentVariable(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 function InitializeSetup(): Boolean;
 var
   UninstallStr: String;
@@ -120,6 +123,11 @@ var
   Answer:       Integer;
 begin
   Result := True;
+
+  // Launched by the app's updater, setup inherits the old app's _PYI_* variables:
+  // the new exe (same path) would think it is the old one's child and look for
+  // python312.dll in its deleted _MEI folder. This makes it start fresh.
+  SetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', '1');
 
   if IsUpgrade() then
   begin
