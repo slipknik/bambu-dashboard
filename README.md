@@ -12,7 +12,10 @@ stampanti via MQTT.
 - Temperature ugello/piatto e velocità ventole
 - Stato AMS (materiali, colori, umidità)
 - Ora stimata di fine stampa
-- Anteprima del piatto in stampa (quando disponibile)
+- Anteprima del piatto in stampa (quando disponibile). Per le stampe avviate
+  dal display viene letta dal file sulla stampante: servono PC e stampante
+  nella stessa rete e il file sulla scheda SD o sulla chiavetta (in Bambu
+  Studio, "Invia" con destinazione "Esterno")
 - Pulsante per saltare un pezzo durante la stampa (skip object)
 
 ## Installazione (Windows)
@@ -79,6 +82,8 @@ indipendente dal resto della dashboard.
 - `bambu_cloud.py` — login e chiamate REST verso l'account Bambu
   (isolato apposta: se Bambu cambia gli endpoint, si aggiorna solo qui)
 - `bambu_mqtt.py` — connessione MQTT per ricevere stato e inviare comandi
+- `bambu_ftp.py` — immagine del piatto letta dal file sulla stampante (FTPS in
+  rete locale)
 - `models.py` — interpretazione "defensiva" dei messaggi della stampante
   (se un campo cambia nome con un aggiornamento firmware, il programma
   non si rompe: mostra "N/D" per quel singolo dato)

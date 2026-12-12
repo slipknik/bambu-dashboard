@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from app_version import get_app_version, parse_version
 from bambu_cloud import BambuCloudClient, BambuAuthError
+from bambu_ftp import fetch_plate_image
 from bambu_mqtt import PrinterConnection
 from config import AppConfig, load_config, save_config
 from gui.login_dialog import LoginDialog
@@ -83,28 +84,54 @@ def _set_autostart(enable: bool) -> None:
 # ---------------------------------------------------------------------------
 
 class _PreviewFetcher(QObject):
-    preview_ready = Signal(str, bytes)
+    preview_ready = Signal(str, str, bytes)  # dev_id, task_name, immagine
 
-    def fetch_async(self, cloud_client: BambuCloudClient, access_token: str, dev_id: str,
-                    task_name: str = "", task_id: str = "") -> None:
-        thread = threading.Thread(
-            target=self._fetch, args=(cloud_client, access_token, dev_id, task_name, task_id), daemon=True
-        )
-        thread.start()
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._busy: set[str] = set()  # una ricerca alla volta per stampante
 
-    def _fetch(self, cloud_client: BambuCloudClient, access_token: str, dev_id: str,
-               task_name: str = "", task_id: str = "") -> None:
+    def fetch_async(self, cloud_client: BambuCloudClient, access_token: str, status) -> None:
+        if status.dev_id in self._busy:
+            return  # ci ripensa _retry_missing_previews
+        self._busy.add(status.dev_id)
+        threading.Thread(
+            target=self._fetch, args=(cloud_client, access_token, status), daemon=True
+        ).start()
+
+    def _fetch(self, cloud_client: BambuCloudClient, access_token: str, status) -> None:
         try:
-            cover_url = cloud_client.get_current_task_cover_url(
-                access_token, dev_id, task_name or None, task_id
-            )
-            if not cover_url:
-                return
-            resp = requests.get(cover_url, timeout=10)
-            if resp.status_code == 200 and resp.content:
-                self.preview_ready.emit(dev_id, resp.content)
+            image = None
+            if status.print_type == "local":
+                # Avviata dal display: meglio il file sulla stampante, nel cloud si
+                # può solo cercare una vecchia stampa con lo stesso nome.
+                image = self._from_printer(cloud_client, access_token, status)
+            if not image:
+                cover_url = cloud_client.get_current_task_cover_url(
+                    access_token, status.dev_id, status.task_name or None, status.task_id
+                )
+                if not cover_url:
+                    return
+                resp = requests.get(cover_url, timeout=10)
+                image = resp.content if resp.status_code == 200 else None
+            if image:
+                self.preview_ready.emit(status.dev_id, status.task_name, image)
         except Exception:
             pass
+        finally:
+            self._busy.discard(status.dev_id)
+
+    @staticmethod
+    def _from_printer(cloud_client: BambuCloudClient, access_token: str, status) -> bytes | None:
+        """None se la stampante non è nella stessa rete o non ha il file."""
+        if not status.lan_ip:
+            return None
+        try:
+            # Il codice di accesso si chiede ogni volta al cloud: mai salvato su disco
+            code = next((d.get("dev_access_code") for d in cloud_client.get_bound_printers(access_token)
+                         if d.get("dev_id") == status.dev_id), None)
+            return fetch_plate_image(status.lan_ip, code, status.task_name, status.gcode_file) if code else None
+        except Exception:
+            return None
 
 
 _GITHUB_API_LATEST = "https://api.github.com/repos/slipknik/bambu-dashboard/releases/latest"
@@ -213,7 +240,7 @@ class MainWindow(QMainWindow):
         self.preview_fetcher = _PreviewFetcher(self)
         self.preview_fetcher.preview_ready.connect(self._on_preview_ready)
         self._last_preview_task: dict[str, str] = {}
-        self._last_task_id: dict[str, str] = {}
+        self._last_status: dict[str, object] = {}  # ultimo PrinterStatus ricevuto
         self._preview_cache: dict[str, bytes] = {}   # chiave: dev_id
         self._preview_task_key: dict[str, str] = {}  # dev_id → task_name per cui è stata scaricata
         self._last_layer: dict[str, int] = {}
@@ -737,24 +764,23 @@ class MainWindow(QMainWindow):
         if curr == "RUNNING":
             self._last_layer[dev_id] = current_layer
 
-        self._last_task_id[dev_id] = status.task_id
+        self._last_status[dev_id] = status
         if status.task_name and self._last_preview_task.get(dev_id) != status.task_name:
             self._last_preview_task[dev_id] = status.task_name
             if self.cloud_client and self.config.access_token:
-                self.preview_fetcher.fetch_async(
-                    self.cloud_client, self.config.access_token, dev_id,
-                    status.task_name, status.task_id
-                )
+                self.preview_fetcher.fetch_async(self.cloud_client, self.config.access_token, status)
 
     def _notify(self, title: str, message: str,
                 icon: QSystemTrayIcon.MessageIcon = QSystemTrayIcon.MessageIcon.Information) -> None:
         if self._tray and self._tray.isSystemTrayAvailable():
             self._tray.showMessage(title, message, icon, 6000)
 
-    def _on_preview_ready(self, dev_id: str, image_bytes: bytes) -> None:
+    def _on_preview_ready(self, dev_id: str, task_name: str, image_bytes: bytes) -> None:
+        if task_name != self._last_preview_task.get(dev_id):
+            return  # nel frattempo è partita un'altra stampa
         self._preview_cache[dev_id] = image_bytes
         # Registra per quale task è stata scaricata questa anteprima
-        self._preview_task_key[dev_id] = self._last_preview_task.get(dev_id, "")
+        self._preview_task_key[dev_id] = task_name
         card = self.cards.get(dev_id)
         if card:
             card.set_preview_bytes(image_bytes)
@@ -888,8 +914,7 @@ class MainWindow(QMainWindow):
             need_fetch = (dev_id not in self._preview_cache) or (task and task != cached_task)
             if need_fetch and layer <= 10:
                 self.preview_fetcher.fetch_async(
-                    self.cloud_client, self.config.access_token, dev_id, task,
-                    self._last_task_id.get(dev_id, "")
+                    self.cloud_client, self.config.access_token, self._last_status[dev_id]
                 )
 
     def _refresh_all(self) -> None:

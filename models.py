@@ -233,6 +233,9 @@ class PrinterStatus:
     total_layers: Optional[int] = None
     task_name: str = ""
     task_id: str = ""  # per le stampe dal cloud coincide con l'id del task cloud
+    print_type: str = ""  # "cloud", oppure "local" se avviata dal display
+    gcode_file: str = ""
+    lan_ip: str = ""
 
     nozzle_temp: Optional[float] = None
     nozzle_target: Optional[float] = None
@@ -403,6 +406,9 @@ class PrinterStatus:
         status.task_name = p.get("subtask_name") or p.get("gcode_file") or ""
         tid = str(p.get("task_id") or "")
         status.task_id = "" if tid == "0" else tid
+        status.print_type = str(p.get("print_type") or "")
+        status.gcode_file = str(p.get("gcode_file") or "")
+        status.lan_ip = _lan_ip(p.get("net"))
 
         status.nozzle_temp = _safe_float(p.get("nozzle_temper"))
         status.nozzle_target = _safe_float(p.get("nozzle_target_temper"))
@@ -541,6 +547,16 @@ _CANCEL_CODES = (0x0300400C, 0x0500400E)
 
 def is_cancel_code(value) -> bool:
     return _safe_int(value) in _CANCEL_CODES
+
+
+def _lan_ip(net) -> str:
+    """Indirizzo in rete locale: la stampante lo manda come intero little-endian."""
+    info = net.get("info") if isinstance(net, dict) else None
+    for item in info if isinstance(info, list) else []:
+        ip = _safe_int(item.get("ip")) if isinstance(item, dict) else None
+        if ip:
+            return ".".join(str(b) for b in (ip & 0xFFFFFFFF).to_bytes(4, "little"))
+    return ""
 
 
 def _safe_int(value) -> Optional[int]:
