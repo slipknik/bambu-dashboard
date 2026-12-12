@@ -28,25 +28,30 @@ SPEED_LABELS = {
 
 # Mappa da dev_model_name (codice Bambu) a nome leggibile e capabilities.
 # I codici sono quelli restituiti dall'API cloud nella lista stampanti.
-# Fonte: community reverse engineering + wiki ufficiale Bambu Lab.
+# Fonte: "model_id" nei profili ufficiali di Bambu Studio (resources/printers).
 PRINTER_MODEL_NAMES = {
     # A Series
     "N1":       "A1 Mini",
     "N2S":      "A1",
     "N2":       "A1 (no AMS)",
+    "N9":       "A2L",
     # P Series
     "C11":      "P1P",
     "C12":      "P1S",
-    "C13":      "P2S",
+    "N7":       "P2S",
+    "N11":      "P3C",
     # X Series
     "BL-P001":  "X1C",
-    "BL-P002":  "X1E",
-    "X2D":      "X2D",
+    "BL-P002":  "X1",
+    "C13":      "X1E",
+    "N6":       "X2D",
     # H Series
-    "H2S":      "H2S",
-    "H2D":      "H2D",
-    "H2D-Pro":  "H2D Pro",
-    "H2C":      "H2C (Vortek)",
+    "O1S":      "H2S",
+    "O1D":      "H2D",
+    "O1E":      "H2D Pro",
+    "O1C":      "H2C (Vortek)",
+    "O1C2":     "H2C (Vortek)",
+    "N10":      "H3C",
 }
 
 # Modelli con due ugelli indipendenti (dual-nozzle).
@@ -120,6 +125,7 @@ SUB_STAGE_LABELS = {
 #
 # major values (enum sN dal sorgente Bambu Connect):
 #   0=idle, 1=filamentChanging, 2=rfidIdentify, 3=assist, 4=calibration
+#   7=coldPull, 8=switchHotend (da DevDefs.h di Bambu Studio)
 #   16=selfTest, 32=debug
 #
 # minor values per major=1 (filamentChanging), enum i0:
@@ -164,6 +170,12 @@ def ams_status_label(ams_status: Optional[int]) -> str:
         if minor == 1:
             return tr("ams_calib_multi")
         return tr("ams_calib")
+
+    if major == 7:  # coldPull
+        return tr("ams_cold_pull")
+
+    if major == 8:  # switchHotend — P3C: cambio dell'ugello in uso
+        return tr("ams_switch_hotend")
 
     if major == 16:  # selfTest
         return tr("ams_selftest")
@@ -219,6 +231,7 @@ class PrinterStatus:
     current_layer: Optional[int] = None
     total_layers: Optional[int] = None
     task_name: str = ""
+    task_id: str = ""  # per le stampe dal cloud coincide con l'id del task cloud
 
     nozzle_temp: Optional[float] = None
     nozzle_target: Optional[float] = None
@@ -355,7 +368,10 @@ class PrinterStatus:
             34: tr("stg_first_layer_err"),
             35: tr("stg_clog"),
         }
-        return _stage_map.get(self.print_sub_stage, f"Stage {self.print_sub_stage}")
+        # Le fasi dalla 36 in poi hanno come chiave il numero: "stg_36", "stg_82"...
+        key = f"stg_{self.print_sub_stage}"
+        text = _stage_map.get(self.print_sub_stage) or tr(key)
+        return text if text != key else f"Stage {self.print_sub_stage}"
 
     @property
     def estimated_finish_time(self) -> Optional[datetime]:
@@ -379,6 +395,8 @@ class PrinterStatus:
         status.current_layer = _safe_int(p.get("layer_num"))
         status.total_layers = _safe_int(p.get("total_layer_num"))
         status.task_name = p.get("subtask_name") or p.get("gcode_file") or ""
+        tid = str(p.get("task_id") or "")
+        status.task_id = "" if tid == "0" else tid
 
         status.nozzle_temp = _safe_float(p.get("nozzle_temper"))
         status.nozzle_target = _safe_float(p.get("nozzle_target_temper"))

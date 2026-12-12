@@ -29,6 +29,7 @@ from bambu_mqtt import PrinterConnection
 from config import AppConfig, load_config, save_config
 from gui.login_dialog import LoginDialog
 from gui.printer_card import PrinterCard
+from models import model_display_name
 from translations import tr, set_language, get_language
 
 # ---------------------------------------------------------------------------
@@ -85,17 +86,17 @@ class _PreviewFetcher(QObject):
     preview_ready = Signal(str, bytes)
 
     def fetch_async(self, cloud_client: BambuCloudClient, access_token: str, dev_id: str,
-                    task_name: str = "") -> None:
+                    task_name: str = "", task_id: str = "") -> None:
         thread = threading.Thread(
-            target=self._fetch, args=(cloud_client, access_token, dev_id, task_name), daemon=True
+            target=self._fetch, args=(cloud_client, access_token, dev_id, task_name, task_id), daemon=True
         )
         thread.start()
 
     def _fetch(self, cloud_client: BambuCloudClient, access_token: str, dev_id: str,
-               task_name: str = "") -> None:
+               task_name: str = "", task_id: str = "") -> None:
         try:
             cover_url = cloud_client.get_current_task_cover_url(
-                access_token, dev_id, task_name or None
+                access_token, dev_id, task_name or None, task_id
             )
             if not cover_url:
                 return
@@ -167,7 +168,7 @@ class PrinterPickerDialog(QDialog):
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
         for dev in devices:
             dev_id = dev.get("dev_id", "")
-            label = f"{dev.get('name', dev_id)} ({dev.get('dev_model_name', '?')})"
+            label = f"{dev.get('name', dev_id)} ({model_display_name(dev.get('dev_model_name', ''))})"
             item = QListWidgetItem(label)
             item.setData(1000, dev_id)
             self.list_widget.addItem(item)
@@ -212,6 +213,7 @@ class MainWindow(QMainWindow):
         self.preview_fetcher = _PreviewFetcher(self)
         self.preview_fetcher.preview_ready.connect(self._on_preview_ready)
         self._last_preview_task: dict[str, str] = {}
+        self._last_task_id: dict[str, str] = {}
         self._preview_cache: dict[str, bytes] = {}   # chiave: dev_id
         self._preview_task_key: dict[str, str] = {}  # dev_id → task_name per cui è stata scaricata
         self._last_layer: dict[str, int] = {}
@@ -739,12 +741,13 @@ class MainWindow(QMainWindow):
         if curr == "RUNNING":
             self._last_layer[dev_id] = current_layer
 
+        self._last_task_id[dev_id] = status.task_id
         if status.task_name and self._last_preview_task.get(dev_id) != status.task_name:
             self._last_preview_task[dev_id] = status.task_name
             if self.cloud_client and self.config.access_token:
                 self.preview_fetcher.fetch_async(
                     self.cloud_client, self.config.access_token, dev_id,
-                    status.task_name
+                    status.task_name, status.task_id
                 )
 
     def _notify(self, title: str, message: str,
@@ -872,7 +875,8 @@ class MainWindow(QMainWindow):
             need_fetch = (dev_id not in self._preview_cache) or (task and task != cached_task)
             if need_fetch and layer <= 10:
                 self.preview_fetcher.fetch_async(
-                    self.cloud_client, self.config.access_token, dev_id, task
+                    self.cloud_client, self.config.access_token, dev_id, task,
+                    self._last_task_id.get(dev_id, "")
                 )
 
     def _refresh_all(self) -> None:

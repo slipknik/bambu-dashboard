@@ -215,7 +215,8 @@ class BambuCloudClient:
     # ------------------------------------------------------------------
     # Anteprima del piatto (best effort)
     # ------------------------------------------------------------------
-    def get_current_task_cover_url(self, access_token: str, dev_id: str, task_name: Optional[str] = None) -> Optional[str]:
+    def get_current_task_cover_url(self, access_token: str, dev_id: str, task_name: Optional[str] = None,
+                                   task_id: str = "") -> Optional[str]:
         """Cerca, tra le ultime attività dell'account, l'anteprima del lavoro
         attualmente associato a questa stampante. Ritorna None se non trovata."""
         try:
@@ -254,52 +255,23 @@ class BambuCloudClient:
                 import re
                 return re.sub(r'[^\w\s]', '', s).strip()
 
-            # 1. Priorità assoluta al task ATTUALMENTE IN STAMPA (status 1 = running, 4 = prepare)
-            if task_name:
-                tn_clean = _clean_title(task_name)
-                tn_words = set(tn_clean.split())
+            # 1. Il lavoro in corso per numero: nelle stampe mandate dal cloud il
+            #    task_id del report MQTT è l'id del task cloud.
+            if task_id:
                 for h in dev_hits:
-                    if h.get("status") in (1, 4):
-                        title_raw = str(h.get("title") or h.get("subtaskName") or h.get("gcodeFileName") or h.get("modelName") or "")
-                        h_clean = _clean_title(title_raw)
-                        if h_clean and tn_clean and (h_clean in tn_clean or tn_clean in h_clean or len(set(h_clean.split()).intersection(tn_words)) > 0):
-                            cover = h.get("cover")
-                            if cover:
-                                return cover
+                    if str(h.get("id")) == task_id:
+                        return h.get("cover") or None
 
-            for h in dev_hits:
-                if h.get("status") in (1, 4):
-                    cover = h.get("cover")
-                    if cover:
-                        return cover
-
-            # 2. Corrispondenza per titolo o subtask su tutti i task recenti della stampante
-            if task_name:
-                tn_clean = _clean_title(task_name)
-                tn_words = set(tn_clean.split())
-                best_cover = None
-                best_score = 0
-
+            # 2. Stesso nome esatto (lo stesso file stampato di nuovo). Niente
+            #    somiglianze parziali: bastava "plate 1" in comune per prendere
+            #    l'immagine di un'altra stampa. Una stampa avviata dal display
+            #    senza task cloud resta senza anteprima: meglio che una sbagliata.
+            tn_clean = _clean_title(task_name)
+            if tn_clean:
                 for h in dev_hits:
                     title_raw = str(h.get("title") or h.get("subtaskName") or h.get("gcodeFileName") or h.get("modelName") or "")
-                    h_clean = _clean_title(title_raw)
-                    h_words = set(h_clean.split())
-
-                    if h_clean and tn_clean:
-                        if h_clean in tn_clean or tn_clean in h_clean:
-                            cover = h.get("cover")
-                            if cover:
-                                return cover
-                        overlap = len(h_words.intersection(tn_words))
-                        if overlap > best_score:
-                            best_score = overlap
-                            best_cover = h.get("cover")
-
-                if best_cover and best_score > 0:
-                    return best_cover
-
-            # Se il lavoro è stato avviato dallo schermo della stampante (da SD card / memoria interna),
-            # non esiste un task Cloud corrispondente. Non restituiamo le anteprime di vecchi task completati!
+                    if _clean_title(title_raw) == tn_clean and h.get("cover"):
+                        return h.get("cover")
             return None
         except Exception:
             return None
