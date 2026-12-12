@@ -625,8 +625,16 @@ def _parse_ams(ams_payload) -> list[AmsUnit]:
         except (ValueError, TypeError):
             is_external = False
 
-        # humidity_raw = percentuale reale; humidity = livello 1-5 (fallback)
-        humidity = _safe_int(unit_raw.get("humidity_raw")) or _safe_int(unit_raw.get("humidity"))
+        # humidity_raw = percentuale reale ("humidity" è solo un livello 1-5).
+        # P3C e H3C la mandano per zona: come Bambu Studio, si usa la zona che
+        # non essicca (quelle di essiccazione hanno 2 slot).
+        zones = unit_raw.get("zone_info")
+        zones = [z for z in zones if isinstance(z, dict)] if isinstance(zones, list) else []
+        zone = next((z for z in zones if len(z.get("zone_slots") or []) != 2), zones[0] if zones else {})
+        humidity = _safe_int(unit_raw.get("humidity_raw", zone.get("humidity_raw")))
+        temperature = _safe_float(unit_raw.get("temp", zone.get("temp")))
+        if not humidity and not temperature:  # AMS lite: nessun sensore, manda 0 e 0.0
+            humidity = temperature = None
 
         dry_setting = unit_raw.get("dry_setting") or {}
         if not isinstance(dry_setting, dict):
@@ -634,7 +642,7 @@ def _parse_ams(ams_payload) -> list[AmsUnit]:
         unit = AmsUnit(
             unit_id=unit_id,
             humidity=humidity,
-            temperature=_safe_float(unit_raw.get("temp")),
+            temperature=temperature,
             is_external=is_external,
             dry_temp=_safe_float(dry_setting.get("dry_temperature")) if dry_setting.get("dry_temperature", -1) != -1 else None,
             dry_time=_safe_int(unit_raw.get("dry_time")) if unit_raw.get("dry_time", 0) > 0 else None,
