@@ -263,6 +263,7 @@ class PrinterCard(QWidget):
         "PAUSE":   "#ffb300",
         "FINISH":  "#19F01C",
         "FAILED":  "#e53935",
+        "CANCELLED": "#aaa",
         "IDLE":    "#aaa",
         "PREPARE": "#ffb300",
         "SLICING": "#aaa",

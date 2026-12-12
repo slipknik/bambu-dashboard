@@ -688,14 +688,10 @@ class MainWindow(QMainWindow):
                     QSystemTrayIcon.MessageIcon.Information,
                 )
                 self._log_print_history(dev_id, printer_name, status, "Completata")
-            elif prev == "RUNNING" and curr == "FAILED":
-                self._notify(
-                    "Errore stampa",
-                    f"{printer_name}: la stampa è fallita",
-                    QSystemTrayIcon.MessageIcon.Critical,
-                )
-                self._log_print_history(dev_id, printer_name, status, "Fallita")
-            elif prev in ("IDLE", "FINISH", "FAILED", "PREPARE") and curr == "RUNNING":
+            elif prev in ("RUNNING", "PAUSE") and curr in ("FAILED", "CANCELLED"):
+                # Il codice di annullamento può arrivare poco dopo lo stato FAILED
+                QTimer.singleShot(5000, lambda: self._on_print_stopped(dev_id, printer_name, status))
+            elif prev in ("IDLE", "FINISH", "FAILED", "CANCELLED", "PREPARE") and curr == "RUNNING":
                 self._notify(
                     "Stampa avviata",
                     f"{printer_name}: {status.task_name or 'stampa in corso'}",
@@ -769,6 +765,23 @@ class MainWindow(QMainWindow):
             card = self.cards.get(dev_id)
             if card:
                 card.set_preview_bytes(image_bytes)
+
+    def _on_print_stopped(self, dev_id: str, printer_name: str, status) -> None:
+        """Stampa finita prima del tempo: annullata dall'utente oppure fallita."""
+        if self._last_print_state.get(dev_id) == "CANCELLED":
+            self._notify(
+                "Stampa interrotta",
+                f"{printer_name}: {status.task_name or 'stampa annullata'}",
+                QSystemTrayIcon.MessageIcon.Information,
+            )
+            self._log_print_history(dev_id, printer_name, status, "Interrotta")
+        else:
+            self._notify(
+                "Errore stampa",
+                f"{printer_name}: la stampa è fallita",
+                QSystemTrayIcon.MessageIcon.Critical,
+            )
+            self._log_print_history(dev_id, printer_name, status, "Fallita")
 
     def _log_print_history(self, dev_id: str, printer_name: str, status, final_state: str) -> None:
         try:
@@ -1031,11 +1044,12 @@ class PrintHistoryWidget(QWidget):
             self.table.setItem(r, 5, QTableWidgetItem(cost_str))
             
             status_val = item.get("status", "")
-            status_item = QTableWidgetItem(status_val)
-            if status_val == "Completata":
-                status_item.setForeground(QColor("#19F01C"))
-            else:
-                status_item.setForeground(QColor("#e53935"))
+            key, color = {
+                "Completata": ("hist_completed_s", "#19F01C"),
+                "Interrotta": ("hist_cancelled_s", "#999"),
+            }.get(status_val, ("hist_failed_s", "#e53935"))
+            status_item = QTableWidgetItem(tr(key))
+            status_item.setForeground(QColor(color))
             self.table.setItem(r, 6, status_item)
 
         self.table.resizeColumnsToContents()

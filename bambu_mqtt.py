@@ -19,7 +19,7 @@ from typing import Optional
 import paho.mqtt.client as mqtt
 from PySide6.QtCore import QObject, Signal
 
-from models import PrinterStatus
+from models import PrinterStatus, is_cancel_code
 
 MQTT_PORT = 8883
 
@@ -238,7 +238,9 @@ class PrinterConnection(QObject):
                 print_delta = dict(print_delta)
                 print_delta["ams"] = {"ams": print_delta["ams"]}
 
+            prev_state = self._latest_print_state.get("gcode_state")
             deep_merge(self._latest_print_state, print_delta)
+            self._remember_cancel(prev_state)
             self._unstick_sub_stage()
             self._unstick_ams_status()
 
@@ -274,6 +276,15 @@ class PrinterConnection(QObject):
                 self.dev_id, self.name, {"print": self._latest_print_state}, model=self.model
             )
             self.status_updated.emit(status)
+
+    def _remember_cancel(self, prev_state: Optional[str]) -> None:
+        """Il codice "stampa annullata" arriva in print_error e dopo pochi secondi
+        torna a 0 (la A1 non manda fail_reason): lo ricordiamo fino alla stampa dopo."""
+        state = self._latest_print_state
+        if is_cancel_code(state.get("print_error")):
+            state["_cancelled"] = True
+        elif state.get("gcode_state") in ("RUNNING", "PREPARE") and state["gcode_state"] != prev_state:
+            state.pop("_cancelled", None)
 
     def _unstick_sub_stage(self) -> None:
         """Sblocca automaticamente 'mc_print_sub_stage' se è rimasto bloccato

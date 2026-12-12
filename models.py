@@ -280,6 +280,7 @@ class PrinterStatus:
             "PAUSE":   tr("state_pause"),
             "FINISH":  tr("state_finish"),
             "FAILED":  tr("state_failed"),
+            "CANCELLED": tr("state_cancelled"),
             "PREPARE": tr("state_prepare"),
             "SLICING": tr("state_slicing"),
         }
@@ -324,7 +325,8 @@ class PrinterStatus:
 
     @property
     def sub_stage_label(self) -> str:
-        if self.print_sub_stage is None or self.print_sub_stage in (0, 255):
+        # Negativo = nessuna fase (P3C: -1 mentre stampa), come in Bambu Studio
+        if self.print_sub_stage is None or self.print_sub_stage < 0 or self.print_sub_stage in (0, 255):
             return ""
         if self.raw_state not in ("RUNNING", "PREPARE"):
             return ""
@@ -391,6 +393,9 @@ class PrinterStatus:
         p = payload.get("print", payload)  # alcuni firmware annidano sotto "print"
 
         status.raw_state = p.get("gcode_state", status.raw_state)
+        # La stampante dice FAILED anche se la stampa l'ha fermata l'utente
+        if status.raw_state == "FAILED" and (p.get("_cancelled") or is_cancel_code(p.get("fail_reason"))):
+            status.raw_state = "CANCELLED"
         status.progress_percent = _safe_int(p.get("mc_percent"))
         status.remaining_minutes = _safe_int(p.get("mc_remaining_time"))
         status.current_layer = _safe_int(p.get("layer_num"))
@@ -528,6 +533,14 @@ class PrinterStatus:
         status.last_error = str(err) if err else None
 
         return status
+
+
+# "The task was canceled" (0300-400C) e "Job was cancelled" (0500-400E)
+_CANCEL_CODES = (0x0300400C, 0x0500400E)
+
+
+def is_cancel_code(value) -> bool:
+    return _safe_int(value) in _CANCEL_CODES
 
 
 def _safe_int(value) -> Optional[int]:
