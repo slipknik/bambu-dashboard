@@ -477,7 +477,7 @@ class PrinterCard(QWidget):
                         slot.set_temp(tool.temp, tool.target)
                     unit_w.add_slot(slot)
             else:
-                label = f"AMS {regular_index + 1}"
+                label = unit.name or f"AMS {regular_index + 1}"
                 unit_w = AmsUnitWidget(label, humidity=unit.humidity, temperature=unit.temperature)
                 if first_regular_widget is None:
                     first_regular_widget = unit_w

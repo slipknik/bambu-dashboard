@@ -213,6 +213,7 @@ class AmsUnit:
     temperature: Optional[float] = None
     trays: list[AmsTray] = field(default_factory=list)
     is_external: bool = False            # True per unità con id >= 128 (AMS HT, essiccatori)
+    name: str = ""                       # solo AMS integrate: "AMS 3H" (H3C), "AMS 3P" (P3C)
     dry_temp: Optional[float] = None    # temperatura essiccazione attiva
     dry_time: Optional[int] = None      # minuti rimanenti essiccazione
 
@@ -597,6 +598,17 @@ def _parse_tools(nozzle_raw) -> list[NozzleTool]:
     return sorted(tools, key=lambda t: t.addr)
 
 
+# AMS integrate nella stampante: tipo = 4 bit bassi di "info" (DevAmsType in Bambu Studio).
+RACK_AMS_NAMES = {6: "AMS 3H", 7: "AMS 3P"}
+
+
+def _rack_ams_name(info) -> str:
+    try:
+        return RACK_AMS_NAMES.get(int(str(info), 16) & 0xF, "")
+    except ValueError:
+        return ""
+
+
 def _parse_ams(ams_payload) -> list[AmsUnit]:
     units: list[AmsUnit] = []
     if not ams_payload:
@@ -644,6 +656,7 @@ def _parse_ams(ams_payload) -> list[AmsUnit]:
             humidity=humidity,
             temperature=temperature,
             is_external=is_external,
+            name=_rack_ams_name(unit_raw.get("info")),
             dry_temp=_safe_float(dry_setting.get("dry_temperature")) if dry_setting.get("dry_temperature", -1) != -1 else None,
             dry_time=_safe_int(unit_raw.get("dry_time")) if unit_raw.get("dry_time", 0) > 0 else None,
         )
