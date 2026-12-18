@@ -204,6 +204,7 @@ class NozzleTool:
     active: bool = False            # montato sulla testina in questo momento
     ams_id: Optional[int] = None    # slot AMS legato all'ugello (da snow), None se vuoto
     slot: Optional[int] = None
+    ext: Optional[AmsTray] = None   # bobina esterna che alimenta l'ugello (vir_slot), se in uso
 
 
 @dataclass
@@ -516,6 +517,20 @@ class PrinterStatus:
                 status.pos_y = _safe_float(tool.get("pos_y"))
                 status.pos_z = _safe_float(tool.get("pos_z"))
             status.tools = _parse_tools(dev.get("nozzle"))
+            # P3C: un ugello puo' prendere il filamento dalla sua bobina esterna;
+            # snow punta allora all'id del vir_slot (verificato: testa 5 -> 251, TPU).
+            vir = p.get("vir_slot")
+            vir = {_safe_int(v.get("id")): v for v in vir if isinstance(v, dict)} if isinstance(vir, list) else {}
+            for t in status.tools:
+                v = vir.get(t.ams_id)
+                if v is not None:
+                    material = v.get("tray_type") or ""
+                    t.ext = AmsTray(
+                        slot_id=str(t.ams_id),
+                        material=material,
+                        color_hex="#" + ((v.get("tray_color") or "")[:6] or "999999"),
+                        is_empty=not material,
+                    )
             # P3C: nozzle_temper in radice segue l'ugello appena parcheggiato,
             # non quello in uso. Quello vero e' nell'estrusore (stesso impacchettamento).
             ext = dev.get("extruder")
@@ -596,7 +611,8 @@ def _parse_tools(nozzle_raw) -> list[NozzleTool]:
     bed_temper / bed_target_temper). L'ugello montato sulla testina ha id < 16
     (id dell'estrusore), quelli nel magazzino id 16 + addr_id.
     snow = (id AMS << 8) | slot del filamento legato (0x2100..0x2106 sulla P3C,
-    AMS 33); byte alto >= 0xF0 = nessun filamento.
+    AMS 33); byte basso 0xFF = nessun filamento (come Bambu Studio). Id AMS 249..255
+    = bobina esterna dell'ugello (vir_slot 255 - addr_id): 0xFB00 sulla testa 5.
     Con 2 ugelli o meno (H2D) non serve: restituisce lista vuota.
     Verificato su registrazione MQTT reale della P3C (3 cambi ugello).
     """
@@ -615,7 +631,7 @@ def _parse_tools(nozzle_raw) -> list[NozzleTool]:
         snow = _safe_int(n.get("snow"))
         if addr is None:
             continue
-        legato = snow is not None and (snow >> 8) < 0xF0
+        legato = snow is not None and (snow & 0xFF) != 0xFF
         tools.append(NozzleTool(
             addr=addr,
             temp=float(raw & 0xFFFF) if raw is not None else None,

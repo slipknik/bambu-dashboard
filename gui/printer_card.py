@@ -497,12 +497,14 @@ class PrinterCard(QWidget):
                     except (ValueError, TypeError):
                         tray_num = None
                     display = f"{prefix}{tray_num + 1}" if tray_num is not None else f"{prefix}?"
-                    slot = AmsTraySlot(display)
-                    if tray.is_empty:
+                    tool = _tool_for(status.tools, unit.unit_id, tray_num)
+                    # P3C: se l'ugello prende dalla bobina esterna si mostra quella (come Bambu Studio)
+                    src = tool.ext if tool is not None and tool.ext is not None else tray
+                    slot = AmsTraySlot(display + (" Ext" if src is not tray else ""))
+                    if src.is_empty:
                         slot.set_empty()
                     else:
-                        slot.set_filled(tray.material, tray.color_hex)
-                    tool = _tool_for(status.tools, unit.unit_id, tray_num)
+                        slot.set_filled(src.material, src.color_hex)
                     if tool is not None:
                         slot.set_temp(tool.temp, tool.target)
                     if status.tools:
@@ -598,5 +600,6 @@ def _tool_for(tools, unit_id, slot_num):
         if t.ams_id == uid and t.slot == slot_num:
             return t
     if any(t.ams_id == uid for t in tools):
-        return next((t for t in tools if t.ams_id is None and t.addr == slot_num), None)
+        # slot vuoto o ugello che prende dalla sua bobina esterna
+        return next((t for t in tools if t.ams_id != uid and t.addr == slot_num), None)
     return None
